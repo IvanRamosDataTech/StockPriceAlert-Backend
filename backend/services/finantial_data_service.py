@@ -122,7 +122,7 @@ class FinancialDataService:
         period - Data period to fetch (e.g. "1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max")
         interval - Data interval (e.g. "1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h", "1d", "5d", "1wk", "1mo")
         
-        return - A dictionary containing min_price_in_period, max_price_in_period and avg_price_in_period
+        return - A dictionary containing min_price_in_period, max_price_in_period, avg_price_in_period and median_price_in_period
         """
         try:
             ticker_data = yf.Ticker(ticker)
@@ -148,6 +148,8 @@ class FinancialDataService:
                 "min_price_in_period": round(recent_history["Low"].min(), 2),
                 "max_price_in_period": round(recent_history["High"].max(), 2),
                 "avg_price_in_period": round(recent_history["Close"].mean(), 2),
+                "median_price_in_period": round(recent_history["Close"].median(), 2),
+                "trailingPE": ticker_data.info['trailingPE'] if 'trailingPE' in ticker_data.info else None,
                 "50DayAverage": ticker_data.info['fiftyDayAverage'] if 'fiftyDayAverage' in ticker_data.info else None,
                 "200DayAverage": ticker_data.info['twoHundredDayAverage'] if 'twoHundredDayAverage' in ticker_data.info else None,
                 "price_change": round(ticker_data.info['regularMarketPrice'] - ticker_data.info['previousClose'], 2),

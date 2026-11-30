@@ -1,4 +1,5 @@
 from flask import Blueprint, jsonify, request
+import html
 import logging
 import math
 from ..services.telegram_service import TelegramService
@@ -60,6 +61,84 @@ def _search_command(args):
         TelegramService.send_message(current_app, f"Error processing search command: {e}")
         return
     
+def _html(value):
+    """Escape a value for Telegram's HTML parse mode."""
+    return html.escape(str(value), quote=False)
+
+def _ratio(value):
+    """Format a ratio such as P/E to 2 decimals, or N/A when yfinance has no value (ETFs, crypto, losses)."""
+    return "N/A" if value is None else f"{value:.2f}"
+
+def _percent_vs(current, reference):
+    """Describe how far current is from reference, e.g. '🟢 3.21% above' / '🔴 1.50% below'."""
+    if current is None or not reference:
+        return "N/A"
+    diff = (current - reference) / reference * 100
+    if round(diff, 2) == 0:
+        return "0.00% (equal)"
+    # Telegram messages can't be colored, so a green/red circle marks the direction
+    marker, word = ("\U0001F7E2", "above") if diff > 0 else ("\U0001F534", "below")
+    return f"{marker} {abs(diff):.2f}% {word}"
+
+def _price_in_mxn(price, currency):
+    """Convert price from its currency to MXN with the latest rate, or None if not applicable.
+
+    MXN prices need no conversion, and currencies outside SUPPORTED_CURRENCY_PAIRS are skipped
+    rather than guessed. A failed rate lookup must not break /info, so it also returns None.
+    """
+    pair = f"{currency}/MXN"
+    if price is None or currency == "MXN" or pair not in SUPPORTED_CURRENCY_PAIRS:
+        return None
+    try:
+        exchange_rate = FinancialDataService.exchange_rate(pair=pair)
+        return round(price * exchange_rate['rate'], 2) if exchange_rate else None
+    except Exception as e:
+        logger.error(f"Could not convert {currency} price to MXN: {e}")
+        return None
+
+def _info_prices_section(info, period, interval):
+    cur = _html(info['currency'])
+    price = info['current_price']
+    price_mxn = _price_in_mxn(price, info['currency'])
+    mxn_text = f" (\u2248 {price_mxn} MXN)" if price_mxn is not None else ""
+    return (
+        f"<b>Prices</b> (period {_html(period)}, interval {_html(interval)})\n"
+        f"<b>Current Price: {price} {cur}{mxn_text}</b>\n"
+        f"Previous Price: {info['previous_price']} {cur}\n"
+        f"Min Price in Period: {info['min_price_in_period']} {cur}\n"
+        f"Current vs Min: {_percent_vs(price, info['min_price_in_period'])}\n"
+        f"Max Price in Period: {info['max_price_in_period']} {cur}\n"
+        f"Current vs Max: {_percent_vs(price, info['max_price_in_period'])}\n"
+        f"Average Price in Period: {info['avg_price_in_period']} {cur}\n"
+        f"Median Price in Period: {info['median_price_in_period']} {cur}\n"
+        f"Current vs Average: {_percent_vs(price, info['avg_price_in_period'])}\n"
+        f"Current vs Median: {_percent_vs(price, info['median_price_in_period'])}\n\n"
+    )
+
+def _info_price_statistics_section(info):
+    cur = _html(info['currency'])
+    price = info['current_price']
+
+    def vs(label, key):
+        # The percentage goes right below the metric it is measured against
+        return f"{label}: {info[key]} {cur}\nCurrent vs {label}: {_percent_vs(price, info[key])}\n"
+
+    return (
+        "Price Statistics\n"
+        f"Price Change: {info['price_change']} {cur} ({info['price_change_percent']}%)\n"
+        f"P/E (trailing 12 months): {_ratio(info['trailingPE'])}\n"
+        + vs("50 Day Average", "50DayAverage")
+        + vs("200 Day Average", "200DayAverage")
+        + vs("52 Week Low", "52wkLow")
+        + vs("52 Week High", "52wkHigh")
+        + f"All Time High: {info['allTimeHigh']} {cur}\n"
+        f"All Time Low: {info['allTimeLow']} {cur}\n"
+        f"Target High Price: {info['targetHighPrice']} {cur}\n"
+        f"Target Low Price: {info['targetLowPrice']} {cur}\n"
+        f"Target Mean Price: {info['targetMeanPrice']} {cur}\n"
+        f"Target Median Price: {info['targetMedianPrice']} {cur}"
+    )
+
 def _info_command(args):
     try:
         if len(args) == 0:
@@ -76,13 +155,15 @@ def _info_command(args):
 
         ticker = _normalize_ticker(args[0])
         info = FinancialDataService.get_ticker_info(ticker, period, interval)
-        output = f"{info['ticker']}  {info['displayed_name']}:\n\n"
-        output += f"General Info\nSector: {info['sector']}\nIndustry: {info['industry']}\n\n"
+        cur = _html(info['currency'])
+        # Sent with parse_mode=HTML, so every dynamic string is escaped (names like 'AT&T' contain & or <)
+        output = f"<b>{_html(info['ticker'])}  {_html(info['displayed_name'])}</b>\n\n"
+        output += _info_prices_section(info, period, interval)
+        output += f"General Info\nSector: {_html(info['sector'])}\nIndustry: {_html(info['industry'])}\n\n"
         output += f"Volume Statistics\nVolume: {info['volume']}\nAverage Volume: {info['averageVolume']}\nAverage Volume (10 days): {info['averageVolume10days']}\nAverage Daily Volume (10 days): {info['averageDailyVolume10Day']}\n\n"
-        output += f"Bid: {info['bid']} {info['currency']}\nBid Size: {info['bidSize']}\nAsk: {info['ask']} {info['currency']}\nAsk Size: {info['askSize']}\n\n"
-        output += f"Price In Period {period} {interval}:\nPrevious Price: {info['previous_price']} {info['currency']}\nCurrent Price: {info['current_price']} {info['currency']}\nPrice Change: {info['price_change']} {info['currency']} ({info['price_change_percent']}%)\nMin Price in Period: {info['min_price_in_period']} {info['currency']}\nMax Price in Period: {info['max_price_in_period']} {info['currency']}\nAverage Price in Period: {info['avg_price_in_period']} {info['currency']}\n\n"
-        output += f"Price Statistics\n50 Day Average: {info['50DayAverage']} {info['currency']}\n200 Day Average: {info['200DayAverage']} {info['currency']}\n52 Week Low: {info['52wkLow']} {info['currency']}\n52 Week High: {info['52wkHigh']} {info['currency']}\nAll Time High: {info['allTimeHigh']} {info['currency']}\nAll Time Low: {info['allTimeLow']} {info['currency']}\nTarget High Price: {info['targetHighPrice']} {info['currency']}\nTarget Low Price: {info['targetLowPrice']} {info['currency']}\nTarget Mean Price: {info['targetMeanPrice']} {info['currency']}\nTarget Median Price: {info['targetMedianPrice']} {info['currency']}"
-        TelegramService.send_message(current_app, output)
+        output += f"Bid: {info['bid']} {cur}\nBid Size: {info['bidSize']}\nAsk: {info['ask']} {cur}\nAsk Size: {info['askSize']}\n\n"
+        output += _info_price_statistics_section(info)
+        TelegramService.send_message(current_app, output, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error processing info command: {e}")
         TelegramService.send_message(current_app, f"Error processing info command: {e}")
