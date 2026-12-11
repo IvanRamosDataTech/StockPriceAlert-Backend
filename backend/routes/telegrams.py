@@ -1,15 +1,21 @@
 from flask import Blueprint, jsonify, request
+import html
 import logging
+import math
 from ..services.telegram_service import TelegramService
-from ..services.finantial_data_service import FinancialDataService
+from ..services.finantial_data_service import FinancialDataService, SUPPORTED_CURRENCIES, SUPPORTED_CURRENCY_PAIRS
 from ..logic_units.watchlists_units import fetch_watchlists, new_watchlist, add_asset_to_watchlist, remove_asset_from_watchlist, delete_watchlist
-from ..logic_units.alerts_units import fetch_alerts, create_alert, delete_alert, update_alert
+from ..logic_units.alerts_units import fetch_alerts, create_alert, delete_alert, update_alert, normalize_alert_type
 
 from flask import current_app
 
 logger = logging.getLogger(__name__)
 
 telegrams_blueprint = Blueprint('telegrams', __name__, url_prefix='/telegram')
+
+def _normalize_ticker(ticker):
+    """Tickers are stored uppercase, so accept any casing from the user (e.g. 'aapl', 'bTc-usd')."""
+    return ticker.strip().upper()
 
 def _help_command(args):
     help_text = (
@@ -18,8 +24,12 @@ def _help_command(args):
         "/search {query} - Searches for assets matching with given term. \n"
         "/info {ticker} {period} {interval} - Returns detailed information for a given asset ticker. Optionally provide a period and interval.\n"
         "/ex_rate - Returns the latest exchange rate for USD/MXN.\n"
-        "/convert {amount} - Converts a given amount from USD to MXN using the latest exchange rate. E.g. /convert 100\n"
-        "/prices {ticker1 ticker2 ...} - Returns the latest prices for a list of asset tickers. Asset tickers should be provided as space separated values.\n"
+        "/convert {currency pair} {amount} - Converts an amount from the first currency of the pair to the second one using the latest exchange rate. "
+        "Pair format is BASE/QUOTE (not case-sensitive). If the pair is omitted, USD/MXN is used. "
+        "Common pairs: USD/MXN, EUR/MXN, GBP/MXN, EUR/USD, GBP/USD, USD/JPY, USD/CAD, USD/CHF, AUD/USD, USD/CNY, USD/BRL. "
+        "Currencies: USD, MXN, EUR, GBP, JPY, CAD, CHF, AUD, CNY, BRL (send an unsupported pair to see the full list). "
+        "E.g. /convert 100, /convert EUR/MXN 100, /convert gbp/usd 50\n"
+        "/prices {ticker_or_watchlist ...} - Returns the latest prices for asset tickers and/or whole watchlists. Provide space separated tickers and/or single-word watchlist names (not case-sensitive); a watchlist name returns every asset in it. A multi-word watchlist name works only when it is the sole argument. E.g. /prices AAPL GOOGL, /prices Indexed, /prices Tech Stocks, /prices AAPL Bonds\n"
         "/watchlists {watchlist_name} - Returns all user's watchlists. Optionally, can provide a name to filter.\n"
         "/watchlist_new {watchlist_name} - Creates a new watchlist with the given name.\n"
         "/watchlist_add {watchlist_id} {asset_ticker} - Adds an asset to a watchlist.\n"
@@ -51,6 +61,84 @@ def _search_command(args):
         TelegramService.send_message(current_app, f"Error processing search command: {e}")
         return
     
+def _html(value):
+    """Escape a value for Telegram's HTML parse mode."""
+    return html.escape(str(value), quote=False)
+
+def _ratio(value):
+    """Format a ratio such as P/E to 2 decimals, or N/A when yfinance has no value (ETFs, crypto, losses)."""
+    return "N/A" if value is None else f"{value:.2f}"
+
+def _percent_vs(current, reference):
+    """Describe how far current is from reference, e.g. '🟢 3.21% above' / '🔴 1.50% below'."""
+    if current is None or not reference:
+        return "N/A"
+    diff = (current - reference) / reference * 100
+    if round(diff, 2) == 0:
+        return "0.00% (equal)"
+    # Telegram messages can't be colored, so a green/red circle marks the direction
+    marker, word = ("\U0001F7E2", "above") if diff > 0 else ("\U0001F534", "below")
+    return f"{marker} {abs(diff):.2f}% {word}"
+
+def _price_in_mxn(price, currency):
+    """Convert price from its currency to MXN with the latest rate, or None if not applicable.
+
+    MXN prices need no conversion, and currencies outside SUPPORTED_CURRENCY_PAIRS are skipped
+    rather than guessed. A failed rate lookup must not break /info, so it also returns None.
+    """
+    pair = f"{currency}/MXN"
+    if price is None or currency == "MXN" or pair not in SUPPORTED_CURRENCY_PAIRS:
+        return None
+    try:
+        exchange_rate = FinancialDataService.exchange_rate(pair=pair)
+        return round(price * exchange_rate['rate'], 2) if exchange_rate else None
+    except Exception as e:
+        logger.error(f"Could not convert {currency} price to MXN: {e}")
+        return None
+
+def _info_prices_section(info, period, interval):
+    cur = _html(info['currency'])
+    price = info['current_price']
+    price_mxn = _price_in_mxn(price, info['currency'])
+    mxn_text = f" (\u2248 {price_mxn} MXN)" if price_mxn is not None else ""
+    return (
+        f"<b>Prices</b> (period {_html(period)}, interval {_html(interval)})\n"
+        f"<b>Current Price: {price} {cur}{mxn_text}</b>\n"
+        f"Previous Price: {info['previous_price']} {cur}\n"
+        f"Min Price in Period: {info['min_price_in_period']} {cur}\n"
+        f"Current vs Min: {_percent_vs(price, info['min_price_in_period'])}\n"
+        f"Max Price in Period: {info['max_price_in_period']} {cur}\n"
+        f"Current vs Max: {_percent_vs(price, info['max_price_in_period'])}\n"
+        f"Average Price in Period: {info['avg_price_in_period']} {cur}\n"
+        f"Median Price in Period: {info['median_price_in_period']} {cur}\n"
+        f"Current vs Average: {_percent_vs(price, info['avg_price_in_period'])}\n"
+        f"Current vs Median: {_percent_vs(price, info['median_price_in_period'])}\n\n"
+    )
+
+def _info_price_statistics_section(info):
+    cur = _html(info['currency'])
+    price = info['current_price']
+
+    def vs(label, key):
+        # The percentage goes right below the metric it is measured against
+        return f"{label}: {info[key]} {cur}\nCurrent vs {label}: {_percent_vs(price, info[key])}\n"
+
+    return (
+        "Price Statistics\n"
+        f"Price Change: {info['price_change']} {cur} ({info['price_change_percent']}%)\n"
+        f"P/E (trailing 12 months): {_ratio(info['trailingPE'])}\n"
+        + vs("50 Day Average", "50DayAverage")
+        + vs("200 Day Average", "200DayAverage")
+        + vs("52 Week Low", "52wkLow")
+        + vs("52 Week High", "52wkHigh")
+        + f"All Time High: {info['allTimeHigh']} {cur}\n"
+        f"All Time Low: {info['allTimeLow']} {cur}\n"
+        f"Target High Price: {info['targetHighPrice']} {cur}\n"
+        f"Target Low Price: {info['targetLowPrice']} {cur}\n"
+        f"Target Mean Price: {info['targetMeanPrice']} {cur}\n"
+        f"Target Median Price: {info['targetMedianPrice']} {cur}"
+    )
+
 def _info_command(args):
     try:
         if len(args) == 0:
@@ -61,18 +149,21 @@ def _info_command(args):
         interval = "1d"
         
         if len(args) == 3:
-            period = args[1]
-            interval = args[2]
-        
-        ticker = args[0].strip().upper()
+            # yfinance expects lowercase units, e.g. "1mo", "5d", "1wk", "ytd"
+            period = args[1].strip().lower()
+            interval = args[2].strip().lower()
+
+        ticker = _normalize_ticker(args[0])
         info = FinancialDataService.get_ticker_info(ticker, period, interval)
-        output = f"{info['ticker']}  {info['displayed_name']}:\n\n"
-        output += f"General Info\nSector: {info['sector']}\nIndustry: {info['industry']}\n\n"
+        cur = _html(info['currency'])
+        # Sent with parse_mode=HTML, so every dynamic string is escaped (names like 'AT&T' contain & or <)
+        output = f"<b>{_html(info['ticker'])}  {_html(info['displayed_name'])}</b>\n\n"
+        output += _info_prices_section(info, period, interval)
+        output += f"General Info\nSector: {_html(info['sector'])}\nIndustry: {_html(info['industry'])}\n\n"
         output += f"Volume Statistics\nVolume: {info['volume']}\nAverage Volume: {info['averageVolume']}\nAverage Volume (10 days): {info['averageVolume10days']}\nAverage Daily Volume (10 days): {info['averageDailyVolume10Day']}\n\n"
-        output += f"Bid: {info['bid']} {info['currency']}\nBid Size: {info['bidSize']}\nAsk: {info['ask']} {info['currency']}\nAsk Size: {info['askSize']}\n\n"
-        output += f"Price In Period {period} {interval}:\nPrevious Price: {info['previous_price']} {info['currency']}\nCurrent Price: {info['current_price']} {info['currency']}\nPrice Change: {info['price_change']} {info['currency']} ({info['price_change_percent']}%)\nMin Price in Period: {info['min_price_in_period']} {info['currency']}\nMax Price in Period: {info['max_price_in_period']} {info['currency']}\nAverage Price in Period: {info['avg_price_in_period']} {info['currency']}\n\n"
-        output += f"Price Statistics\n50 Day Average: {info['50DayAverage']} {info['currency']}\n200 Day Average: {info['200DayAverage']} {info['currency']}\n52 Week Low: {info['52wkLow']} {info['currency']}\n52 Week High: {info['52wkHigh']} {info['currency']}\nAll Time High: {info['allTimeHigh']} {info['currency']}\nAll Time Low: {info['allTimeLow']} {info['currency']}\nTarget High Price: {info['targetHighPrice']} {info['currency']}\nTarget Low Price: {info['targetLowPrice']} {info['currency']}\nTarget Mean Price: {info['targetMeanPrice']} {info['currency']}\nTarget Median Price: {info['targetMedianPrice']} {info['currency']}"
-        TelegramService.send_message(current_app, output)
+        output += f"Bid: {info['bid']} {cur}\nBid Size: {info['bidSize']}\nAsk: {info['ask']} {cur}\nAsk Size: {info['askSize']}\n\n"
+        output += _info_price_statistics_section(info)
+        TelegramService.send_message(current_app, output, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error processing info command: {e}")
         TelegramService.send_message(current_app, f"Error processing info command: {e}")
@@ -92,44 +183,114 @@ def _exchange_rate_command(args):
         TelegramService.send_message(current_app, f"Error fetching exchange rate {rate}: {e}")
         return
 
+DEFAULT_CURRENCY_PAIR = "USD/MXN"
+
 def _convert_command(args):
+    usage = "Usage: /convert {currency pair} {amount}. E.g. /convert EUR/MXN 100. The pair is optional and defaults to USD/MXN, e.g. /convert 100"
     try:
-        if len(args) == 0:
-            TelegramService.send_message(current_app, "Please provide an amount to convert after the /convert command. E.g. /convert 100")
+        if len(args) == 0 or len(args) > 2:
+            TelegramService.send_message(current_app, f"Please provide an amount to convert. {usage}")
             return
-        
-        amount = float(args[0])
-        rate = "USD/MXN"
-        exchange_rate = FinancialDataService.exchange_rate(pair=rate)
+
+        if len(args) == 1:
+            if "/" in args[0]:
+                TelegramService.send_message(current_app, f"Missing amount. {usage}")
+                return
+            pair, amount_text = DEFAULT_CURRENCY_PAIR, args[0]
+        else:
+            pair, amount_text = args[0].strip().upper(), args[1]
+
+        if pair not in SUPPORTED_CURRENCY_PAIRS:
+            TelegramService.send_message(
+                current_app,
+                f"Unsupported currency pair '{args[0]}'. Use the format BASE/QUOTE, e.g. EUR/MXN.\n\n Common pairs: USD/MXN, EUR/MXN, GBP/MXN, EUR/USD, GBP/USD, USD/JPY, USD/CAD, USD/CHF, AUD/USD, USD/CNY, USD/BRL.",
+            )
+            return
+
+        amount = float(amount_text)
+        if not math.isfinite(amount):
+            raise ValueError("amount must be a finite number")
+
+        base, quote = pair.split("/")
+        exchange_rate = FinancialDataService.exchange_rate(pair=pair)
         if exchange_rate:
             converted_amount = round(amount * exchange_rate['rate'], 2)
-            output = f"{converted_amount} MXN at rate {round(exchange_rate['rate'], 4)} MXN/USD"
+            output = f"{amount:g} {base} = {converted_amount} {quote} at rate {round(exchange_rate['rate'], 4)} {quote}/{base}"
             TelegramService.send_message(current_app, output)
         else:
-            TelegramService.send_message(current_app, f"Could not retrieve exchange rate for {rate}.")
+            TelegramService.send_message(current_app, f"Could not retrieve exchange rate for {pair}.")
     except ValueError:
-        TelegramService.send_message(current_app, "Invalid amount provided. Please provide a numeric value to convert. E.g. /convert 100")
+        TelegramService.send_message(current_app, f"Invalid amount provided. Please provide a numeric value to convert. {usage}")
     except Exception as e:
         logger.error(f"Error converting currency: {e}")
         TelegramService.send_message(current_app, f"Error converting currency: {e}")
         return
 
+def _resolve_prices_targets(args):
+    """Split /prices arguments into sections of tickers.
+
+    Each argument is either a watchlist name (case-insensitive, expands to all its assets)
+    or a ticker. Watchlist names may contain spaces, so the whole argument string is tried
+    as a single name first. If a word is both a watchlist name and a ticker, the watchlist wins.
+
+    Returns a list of (label, tickers) tuples. label is the watchlist name, or None for
+    loose tickers.
+    """
+    watchlists, _ = fetch_watchlists()
+    by_name = {watchlist["name"].lower(): watchlist for watchlist in watchlists}
+
+    def tickers_of(watchlist):
+        return [asset["ticker"] for asset in watchlist["assets"]]
+
+    whole = by_name.get(" ".join(args).strip().lower())
+    if whole:
+        return [(whole["name"], tickers_of(whole))]
+
+    loose_tickers = []
+    watchlist_sections = []
+    for arg in args:
+        if not arg.strip():
+            continue
+        watchlist = by_name.get(arg.strip().lower())
+        if watchlist:
+            watchlist_sections.append((watchlist["name"], tickers_of(watchlist)))
+        else:
+            loose_tickers.append(_normalize_ticker(arg))
+
+    sections = [(None, loose_tickers)] if loose_tickers else []
+    return sections + watchlist_sections
+
 def _prices_command(args):
     try:
         if len(args) == 0:
-            TelegramService.send_message(current_app, "Missing tickers. Please provide a list of asset tickers e.g. /prices AAPL GOOGL MSFT")
+            TelegramService.send_message(current_app, "Missing tickers or watchlist names. Please provide asset tickers and/or watchlist names e.g. /prices AAPL GOOGL MSFT or /prices Indexed")
             return
-        
-        tickers = [arg.strip().upper() for arg in args if arg.strip()]
-        prices = FinancialDataService.latest_prices(tickers)
+
+        sections = _resolve_prices_targets(args)
+
+        # Fetch every distinct ticker once, even if it appears in several sections
+        all_tickers = list(dict.fromkeys(ticker for _, tickers in sections for ticker in tickers))
+        if not all_tickers:
+            names = ", ".join(f"'{label}'" for label, _ in sections)
+            TelegramService.send_message(current_app, f"Watchlist {names} has no assets yet. Add one with /watchlist_add {{watchlist_id}} {{asset_ticker}}")
+            return
+
+        prices = FinancialDataService.latest_prices(all_tickers)
         output = ""
-        for ticker in tickers:
-            output += f"{ticker} {prices[ticker]['original_price']}"
-            if not ".MX" in ticker:
-                output += f", precio justo {prices[ticker]['converted_price']} MXN\n"
-            else:
-                output += "MXN\n"
-            
+        for label, tickers in sections:
+            if label is not None:
+                output += f'"{label}":\n'
+                if not tickers:
+                    output += "  Empty\n"
+            for ticker in tickers:
+                output += f"{ticker} {prices[ticker]['original_price']}"
+                if not ".MX" in ticker:
+                    output += f", precio justo {prices[ticker]['converted_price']} MXN\n"
+                else:
+                    output += "MXN\n"
+            if label is not None:
+                output += "\n"
+
         TelegramService.send_message(current_app, output)
     except Exception as e:
         logger.error(f"Error processing prices command: {e}")
@@ -184,8 +345,8 @@ def _watchlist_add_asset_command(args):
         return
     
     watchlist_id = args[0]
-    ticker = args[1]
-    
+    ticker = _normalize_ticker(args[1])
+
     try:
         updated_watchlist = add_asset_to_watchlist(watchlist_id, ticker)
         TelegramService.send_message(current_app, f"Asset '{ticker}' added to watchlist '{updated_watchlist['name']}' successfully.")
@@ -207,8 +368,8 @@ def _watchlist_remove_asset_command(args):
         return
 
     watchlist_id = args[0]
-    ticker = args[1]
-    
+    ticker = _normalize_ticker(args[1])
+
     try:
         updated_watchlist = remove_asset_from_watchlist(watchlist_id, ticker)
         TelegramService.send_message(current_app, f"Asset '{ticker}' removed from watchlist '{updated_watchlist['name']}' successfully.")
@@ -244,7 +405,7 @@ def _watchlist_delete_command(args):
 
 def _alerts_command(args):
     try:
-        ticker = args[0] if len(args) > 0 else None
+        ticker = _normalize_ticker(args[0]) if len(args) > 0 else None
         message = fetch_alerts(ticker)
         output = ""
         if len(message['alerts']) == 0:
@@ -256,7 +417,10 @@ def _alerts_command(args):
                 if alert['threshold'] is not None:
                     output += f" {alert['threshold']} "
                 if alert['triggered_at']:
-                    output += f"(last triggered at: {alert['triggered_at']})"
+                    output += f"(last triggered at: {alert['triggered_at']}"
+                    if alert['triggered_price'] is not None:
+                        output += f" at price {alert['triggered_price']} USD"
+                    output += ")"
                 output += "\n"
 
         TelegramService.send_message(current_app, output)
@@ -274,11 +438,12 @@ def _alert_set_command(args):
         TelegramService.send_message(current_app, "Missing parameters. Please provide at least an asset ticker and an alert type e.g. /alert_set AAPL PriceAbove 150")
         return
     
-    ticker = args[0]
+    ticker = _normalize_ticker(args[0])
     alert_type = args[1]
     target_price = float(args[2]) if len(args) > 2 else None
-    
+
     try:
+        alert_type = normalize_alert_type(alert_type)  # 'pricebelow' -> 'PriceBelow'
         create_alert(ticker, alert_type, target_price)
         TelegramService.send_message(current_app, f"Alert created successfully for {ticker} with type {alert_type} and target price {target_price}.")
     except ValueError as ve:
@@ -320,6 +485,7 @@ def _alert_update_command(args):
     target_price = float(args[2]) if len(args) > 2 else None
     
     try:
+        alert_type = normalize_alert_type(alert_type)  # 'pricebelow' -> 'PriceBelow'
         update_status = update_alert(alert_id, alert_type, target_price)
         TelegramService.send_message(current_app, update_status["message"])
     except ValueError as ve:

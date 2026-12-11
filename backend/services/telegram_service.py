@@ -5,9 +5,12 @@ logger = logging.getLogger(__name__)
 
 class TelegramService:
     @staticmethod
-    def send_message(app, message):
+    def send_message(app, message, parse_mode=None):
         """
         Sends messages to the configured Telegram bot and chat.
+
+        parse_mode - Optional Telegram formatting mode ("HTML" or "MarkdownV2"). When set,
+        the caller must escape any dynamic text for that mode. Plain text by default.
         """
         with app.app_context():
             bot_token = app.config.get("TELEGRAM_BOT_TOKEN")
@@ -22,6 +25,8 @@ class TelegramService:
                 "chat_id": chat_id,
                 "text": message,
             }
+            if parse_mode:
+                payload["parse_mode"] = parse_mode
 
             try:
                 response = requests.post(url, json=payload, timeout=10)
